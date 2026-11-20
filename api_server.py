@@ -1,3 +1,4 @@
+
 #!/usr/bin/env python3
 """
 api_server.py — Marine Quantum Runtime REST API Wrapper
@@ -354,6 +355,31 @@ class QCGHybridSubmitRequest(BaseModel):
     requires_live_hardware: bool = False
     classical_fallback_acceptable: bool = True
 
+    class Config:
+        # Pre-populates Swagger's request editor with a valid Marine circuit.
+        # Keep this as an example, not as a forced/default execution payload.
+        json_schema_extra = {
+            "example": {
+                "workload": {
+                    "num_qubits": 3,
+                    "gate_sequence": [
+                        {"gate": "h", "qubits": [0]},
+                        {"gate": "cx", "qubits": [0, 1]},
+                        {"gate": "cx", "qubits": [1, 2]}
+                    ],
+                    "shots": 1024,
+                    "seed": 42,
+                    "preferred_provider": "aer"
+                },
+                "workload_type": "GENERAL",
+                "problem_size": 3,
+                "is_qubo_compatible": False,
+                "requires_entanglement": True,
+                "requires_live_hardware": False,
+                "classical_fallback_acceptable": True
+            }
+        }
+
 
 class QCGCapabilityDispatchRequest(BaseModel):
     """QCG POST /hybrid/dispatch request body (mirrors QCG's CapabilityDispatchRequest)."""
@@ -362,6 +388,32 @@ class QCGCapabilityDispatchRequest(BaseModel):
     payload: Dict[str, Any] = Field(default_factory=dict)
     version: str = "1.0.0"
     invocation_id: str = ""
+
+    class Config:
+        # Dispatch payload is the circuit object itself; do NOT nest it under
+        # another "workload" property. This example keeps Swagger aligned with
+        # the adapter's actual _run_qcg_hybrid_workload contract.
+        json_schema_extra = {
+            "example": {
+                "service_id": "QCG-HYBRID-RUNTIME",
+                "operation": "hybrid_submit",
+                "payload": {
+                    "num_qubits": 3,
+                    "gate_sequence": [
+                        {"gate": "h", "qubits": [0]},
+                        {"gate": "cx", "qubits": [0, 1]},
+                        {"gate": "cx", "qubits": [1, 2]}
+                    ],
+                    "shots": 1024,
+                    "seed": 42,
+                    "preferred_provider": "aer",
+                    "requires_live_hardware": False,
+                    "classical_fallback_acceptable": True
+                },
+                "version": "1.0.0",
+                "invocation_id": ""
+            }
+        }
 
 
 # ── Helpers ────────────────────────────────────────────────────────────────────
