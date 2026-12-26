@@ -81,7 +81,7 @@ try:
     from fastapi.encoders import jsonable_encoder
     from fastapi.exceptions import RequestValidationError
     from starlette.exceptions import HTTPException as StarletteHTTPException
-    from pydantic import BaseModel, Field, ValidationError
+    from pydantic import BaseModel, ConfigDict, Field, ValidationError
     import uvicorn
 except ImportError:
     print("ERROR: FastAPI not installed.")
@@ -102,6 +102,11 @@ from src.quantum.providers import provider_registry
 from src.quantum.production_runtime import (
     production_execute, queue_status, provider_capabilities,
     get_noise_profile, get_hardware_constraints, ExecutionLimits,
+)
+from src.quantum.resource_admission import (
+    DEFAULT_ADMISSION_MANAGER,
+    SUPPORTED_GATES,
+    SUPPORTED_SIMULATION_METHODS,
 )
 from src.quantum.providers.base import BackendRequirements, CircuitSpec
 from src.governance.authority_matrix import matrix_snapshot, audit_log
@@ -291,13 +296,14 @@ class SignalPayload(BaseModel):
     confidence:   float = Field(..., ge=0.0, le=1.0, description="Confidence in [0.0, 1.0]")
     variance:     float = Field(..., ge=0.0, description="Variance ≥ 0.0")
 
-    class Config:
-        json_schema_extra = {
+    model_config = ConfigDict(
+        json_schema_extra={
             "example": {
                 "node_id": "qnode_01", "energy_delta": 0.0001,
                 "iterations": 120, "confidence": 0.92, "variance": 0.002,
             }
         }
+    )
 
 
 class QuantumPipelinePayload(BaseModel):
@@ -308,14 +314,15 @@ class QuantumPipelinePayload(BaseModel):
     dissolved_oxygen_mgl:        float = Field(..., ge=0.0,  le=20.0)
     current_density_mAcm2:       float = Field(..., ge=0.0,  le=10.0)
 
-    class Config:
-        json_schema_extra = {
+    model_config = ConfigDict(
+        json_schema_extra={
             "example": {
                 "salinity": 35.2, "temperature_celsius": 18.5, "pH": 7.8,
                 "material_oxidation_potential": 0.44, "dissolved_oxygen_mgl": 6.5,
                 "current_density_mAcm2": 0.12,
             }
         }
+    )
 
 
 class CircuitExecuteRequest(BaseModel):
@@ -327,8 +334,8 @@ class CircuitExecuteRequest(BaseModel):
     require_simulator:  bool         = Field(True)
     require_real_hardware: bool      = Field(False)
 
-    class Config:
-        json_schema_extra = {
+    model_config = ConfigDict(
+        json_schema_extra={
             "example": {
                 "num_qubits": 3, "shots": 1024, "seed": 42,
                 "gate_sequence": [
@@ -339,6 +346,7 @@ class CircuitExecuteRequest(BaseModel):
                 "require_simulator": True,
             }
         }
+    )
 
 
 class GenericInvokeRequest(BaseModel):
@@ -355,10 +363,8 @@ class QCGHybridSubmitRequest(BaseModel):
     requires_live_hardware: bool = False
     classical_fallback_acceptable: bool = True
 
-    class Config:
-        # Pre-populates Swagger's request editor with a valid Marine circuit.
-        # Keep this as an example, not as a forced/default execution payload.
-        json_schema_extra = {
+    model_config = ConfigDict(
+        json_schema_extra={
             "example": {
                 "workload": {
                     "num_qubits": 3,
@@ -379,6 +385,7 @@ class QCGHybridSubmitRequest(BaseModel):
                 "classical_fallback_acceptable": True
             }
         }
+    )
 
 
 class QCGCapabilityDispatchRequest(BaseModel):
@@ -389,11 +396,8 @@ class QCGCapabilityDispatchRequest(BaseModel):
     version: str = "1.0.0"
     invocation_id: str = ""
 
-    class Config:
-        # Dispatch payload is the circuit object itself; do NOT nest it under
-        # another "workload" property. This example keeps Swagger aligned with
-        # the adapter's actual _run_qcg_hybrid_workload contract.
-        json_schema_extra = {
+    model_config = ConfigDict(
+        json_schema_extra={
             "example": {
                 "service_id": "QCG-HYBRID-RUNTIME",
                 "operation": "hybrid_submit",
@@ -414,6 +418,7 @@ class QCGCapabilityDispatchRequest(BaseModel):
                 "invocation_id": ""
             }
         }
+    )
 
 
 # ── Helpers ────────────────────────────────────────────────────────────────────
@@ -427,8 +432,11 @@ def _runtime_status_to_http(status_str: str) -> int:
         "REPLAY_DENIED":        409,
         "CAPABILITY_NOT_FOUND": 404,
         "MODULE_NOT_FOUND":     404,
-        "LIMIT_EXCEEDED":       422,
-        "NO_BACKEND_AVAILABLE": 503,
+        "LIMIT_EXCEEDED":               422,
+        "RESOURCE_LIMIT_EXCEEDED":      422,
+        "UNSUPPORTED_SIMULATION_METHOD": 422,
+        "EXECUTION_CAPACITY_EXHAUSTED": 429,
+        "NO_BACKEND_AVAILABLE":         503,
         "ROUTING_FAILED":       503,
         "EXECUTION_FAILED":     503,
         "FAILED":               500,
@@ -580,6 +588,31 @@ def health():
     return {"status": "ok", "runtime": "marine-quantum-runtime", "version": "1.0.0"}
 
 
+@app.get("/ready", tags=["Health"], summary="Readiness check — no auth required")
+def ready():
+    """Non-blocking readiness check separating liveness from execution readiness."""
+    auth_configured = bool(_RUNTIME_API_KEY)
+    aer_provider = provider_registry.get_provider("aer")
+    aer_health = aer_provider.list_backends()[0].health(0).status.value if aer_provider else "UNAVAILABLE"
+    budget = DEFAULT_ADMISSION_MANAGER.budget_info()
+    is_ready = auth_configured and aer_health == "AVAILABLE"
+    readiness_status = "AVAILABLE" if is_ready else ("DEGRADED" if auth_configured else "UNAVAILABLE")
+    return JSONResponse(
+        status_code=200 if is_ready else 503,
+        content={
+            "status": readiness_status,
+            "ready": is_ready,
+            "auth_configured": auth_configured,
+            "aer_backend_status": aer_health,
+            "resource_derived_max_qubits": budget["resource_derived_max_qubits"],
+            "configured_max_qubits": MAX_QUBITS,
+            "min_shots": MIN_SHOTS,
+            "max_shots": MAX_SHOTS,
+            "contract_version": "1.1.0",
+        },
+    )
+
+
 @app.get("/health/providers", tags=["Health"], dependencies=[Auth],
          summary="Per-backend health status across all 4 providers")
 def provider_health():
@@ -616,14 +649,18 @@ def signal_classify(payload: SignalPayload):
 # ── Quantum Pipeline ───────────────────────────────────────────────────────────
 
 @app.post("/api/v1/quantum/corrosion", tags=["Quantum"], dependencies=[Auth],
-          summary="Assess marine corrosion risk via quantum simulation")
+          summary="Demonstration-only classical deterministic corrosion risk stub")
 def quantum_corrosion(payload: QuantumPipelinePayload):
     """
-    Runs the Hardware-Efficient Ansatz (HEA) corrosion assessment.
-    Uses AerSimulator if installed, falls back to local classical simulator.
-    Returns: degradation_probability, risk_level, recommended_anode_current.
+    Demonstration-only classical deterministic stub (NOT AerSimulator or physical QPU).
+    Returns: degradation_probability, risk_level, recommended_anode_current, plus explicit
+    demonstration_only=True and is_quantum_execution=False flags.
     """
     result = invoke_runtime("quantum_pipeline", payload.model_dump())
+    if isinstance(result, dict):
+        result["demonstration_only"] = True
+        result["is_quantum_execution"] = False
+        result["simulation_type"] = "classical_deterministic_stub"
     return JSONResponse(status_code=_runtime_status_to_http(result["status"]), content=result)
 
 
@@ -729,11 +766,27 @@ def _execute_circuit(request: CircuitExecuteRequest, trace_id: str,
         body["measurement_counts"] = counts
     if is_sim is not None and "is_simulator" not in body:
         body["is_simulator"] = is_sim
+    if backend_name == "local_classical_simulator":
+        body["demonstration_only"] = True
+        body["is_quantum_execution"] = False
+        body["simulation_type"] = "classical_random_stub"
 
     instrumentation["backend_name"]  = backend_name
     instrumentation["circuit_depth"] = _pick(result, "circuit_depth", kind=int)
     _close(status_str)
     body["instrumentation"] = dict(instrumentation)
+
+    # Canonical scientific provenance metadata (additive, non-breaking)
+    circuit_canon = json.dumps(
+        {"num_qubits": request.num_qubits, "gate_sequence": request.gate_sequence, "shots": request.shots, "seed": request.seed},
+        sort_keys=True, separators=(",", ":"),
+    )
+    body.setdefault("circuit_digest", hashlib.sha256(circuit_canon.encode("utf-8")).hexdigest())
+    if isinstance(counts, dict) and sum(counts.values()) > 0:
+        total_c = sum(counts.values())
+        body.setdefault("normalized_probabilities", {k: round(v / total_c, 6) for k, v in counts.items()})
+        res_canon = json.dumps(counts, sort_keys=True, separators=(",", ":"))
+        body.setdefault("result_digest", hashlib.sha256(res_canon.encode("utf-8")).hexdigest())
     return http_code, body
 
 
@@ -939,7 +992,9 @@ def _qcg_execution_envelope(
     runtime_status = str(execution_body.get("status", "FAILED")).upper()
     succeeded = (not timed_out) and 200 <= http_status < 300 and runtime_status == "SUCCESS"
 
-    if succeeded and is_sim is True:
+    if succeeded and backend_name == "local_classical_simulator":
+        classification, path, environment = "CLASSICAL", "CLASSICAL_STUB", "CLASSICAL_DEMO"
+    elif succeeded and is_sim is True:
         classification, path, environment = "QUANTUM_SIMULATED", "SIMULATED", "SIMULATOR"
     elif succeeded:
         # Runtime did not positively identify a simulator. Never claim live hardware.
@@ -1310,6 +1365,33 @@ def quantum_calibration(http_request: Request):
          summary="List all registered capabilities with health")
 def capabilities():
     return get_active_capabilities()
+
+
+@app.get("/api/v1/capabilities/contract", tags=["Capability Platform"], dependencies=[Auth],
+         summary="Authoritative MQR execution contract and resource-derived limits")
+def capabilities_contract():
+    budget = DEFAULT_ADMISSION_MANAGER.budget_info()
+    return {
+        "contract_version": "1.1.0",
+        "runtime": "marine-quantum-runtime",
+        "execution_contract": {
+            "min_shots": MIN_SHOTS,
+            "policy_max_shots": MAX_SHOTS,
+            "aer_theoretical_max_shots": 1_000_000,
+            "configured_max_qubits": MAX_QUBITS,
+            "resource_derived_max_qubits": budget["resource_derived_max_qubits"],
+            "supported_gates": sorted(SUPPORTED_GATES),
+            "simulation_methods": sorted(SUPPORTED_SIMULATION_METHODS),
+            "openqasm_supported": False,
+            "unsupported_capabilities": [
+                "generic_quantum_execution",
+                "physical_qpu_ibm",
+                "physical_qpu_ionq",
+                "vqe_estimator",
+            ],
+        },
+        "capabilities": get_active_capabilities(),
+    }
 
 
 @app.post("/api/v1/capability/{capability_id}", tags=["Capability Platform"], dependencies=[Auth],

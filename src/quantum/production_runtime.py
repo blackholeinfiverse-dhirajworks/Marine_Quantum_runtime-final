@@ -26,6 +26,10 @@ from src.quantum.providers.base import (
 )
 from src.quantum.providers import provider_registry
 from src.quantum.providers.quantum_execution_router import route_and_execute
+from src.quantum.resource_admission import (
+    DEFAULT_ADMISSION_MANAGER,
+    validate_gate_sequence_strict,
+)
 from src.runtime.distributed_runtime_manager import DistributedRuntimeManager, RetryPolicy
 
 
@@ -256,66 +260,83 @@ def production_execute(
         min_qubits=circuit.num_qubits, require_simulator=True
     )
 
-    # Step 1: Limit validation
+    # Step 1: Limit & strict gate validation
     limit_check = active_limits.validate(circuit)
-    if not limit_check["valid"]:
+    gate_errors = validate_gate_sequence_strict(circuit.num_qubits, circuit.gate_sequence)
+    if not limit_check["valid"] or gate_errors:
+        all_violations = list(limit_check["violations"]) + gate_errors
         return {
             "status":               "LIMIT_EXCEEDED",
             "result":               None,
             "routing":              None,
-            "execution_limits":     {"violations": limit_check["violations"]},
+            "execution_limits":     {"violations": all_violations},
             "provider_capabilities": None,
-            "errors":               limit_check["violations"],
+            "errors":               all_violations,
         }
 
-    # Step 2: Backend availability check
-    caps = provider_capabilities()
-    health_summary = provider_registry.provider_health_summary()
-    any_available = any(
-        summary["available"] > 0 for summary in health_summary.values()
-    )
-    if not any_available:
+    # Step 1b: Atomic resource-aware memory & concurrency admission
+    reservation, adm_err = DEFAULT_ADMISSION_MANAGER.admit_and_reserve(circuit.num_qubits)
+    if adm_err is not None:
         return {
-            "status":               "NO_BACKEND_AVAILABLE",
-            "result":               None,
-            "routing":              None,
-            "execution_limits":     {"active_limits": active_limits.__dict__},
-            "provider_capabilities": caps,
-            "errors":               ["No backend reporting AVAILABLE across all providers"],
+            "status":                adm_err["status"],
+            "result":                None,
+            "routing":               None,
+            "execution_limits":      DEFAULT_ADMISSION_MANAGER.snapshot(),
+            "provider_capabilities": None,
+            "errors":                [adm_err["error"]],
         }
 
-    # Step 3: Route and execute
-    if manager is not None:
-        job_id = manager.submit_job(circuit, requirements,
-                                    RetryPolicy(max_retries=active_limits.max_retries))
-        job_results = manager.process_queue()
-        job = next((j for j in job_results if j["job_id"] == job_id), None)
-        routing_info = {"via": "distributed_runtime_manager", "job_id": job_id}
-        if job and job["status"] == "COMPLETED":
+    try:
+        # Step 2: Backend availability check
+        caps = provider_capabilities()
+        health_summary = provider_registry.provider_health_summary()
+        any_available = any(
+            summary["available"] > 0 for summary in health_summary.values()
+        )
+        if not any_available:
             return {
-                "status":               "SUCCESS",
-                "result":               job["result"],
+                "status":               "NO_BACKEND_AVAILABLE",
+                "result":               None,
+                "routing":              None,
+                "execution_limits":     {"active_limits": active_limits.__dict__},
+                "provider_capabilities": caps,
+                "errors":               ["No backend reporting AVAILABLE across all providers"],
+            }
+
+        # Step 3: Route and execute
+        if manager is not None:
+            job_id = manager.submit_job(circuit, requirements,
+                                        RetryPolicy(max_retries=active_limits.max_retries))
+            job_results = manager.process_queue()
+            job = next((j for j in job_results if j["job_id"] == job_id), None)
+            routing_info = {"via": "distributed_runtime_manager", "job_id": job_id}
+            if job and job["status"] == "COMPLETED":
+                return {
+                    "status":               "SUCCESS",
+                    "result":               job["result"],
+                    "routing":              routing_info,
+                    "execution_limits":     {"active_limits": active_limits.__dict__},
+                    "provider_capabilities": caps,
+                    "errors":               [],
+                }
+            return {
+                "status":               "EXECUTION_FAILED",
+                "result":               None,
                 "routing":              routing_info,
                 "execution_limits":     {"active_limits": active_limits.__dict__},
                 "provider_capabilities": caps,
-                "errors":               [],
+                "errors":               [job["error"] if job else "Job not found after queue processing"],
             }
+
+        route_result = route_and_execute(circuit, requirements,
+                                         max_failover_attempts=active_limits.max_retries + 1)
         return {
-            "status":               "EXECUTION_FAILED",
-            "result":               None,
-            "routing":              routing_info,
+            "status":               route_result["status"],
+            "result":               route_result["result"],
+            "routing":              route_result["routing"],
             "execution_limits":     {"active_limits": active_limits.__dict__},
             "provider_capabilities": caps,
-            "errors":               [job["error"] if job else "Job not found after queue processing"],
+            "errors":               route_result["errors"],
         }
-
-    route_result = route_and_execute(circuit, requirements,
-                                     max_failover_attempts=active_limits.max_retries + 1)
-    return {
-        "status":               route_result["status"],
-        "result":               route_result["result"],
-        "routing":              route_result["routing"],
-        "execution_limits":     {"active_limits": active_limits.__dict__},
-        "provider_capabilities": caps,
-        "errors":               route_result["errors"],
-    }
+    finally:
+        DEFAULT_ADMISSION_MANAGER.release(reservation)

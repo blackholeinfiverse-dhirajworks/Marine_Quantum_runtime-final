@@ -42,18 +42,37 @@ def route_and_execute(
     negotiation = provider_registry.negotiate_with_health(requirements)
     candidates  = negotiation["attempted"]
 
-    # Re-derive an ordered candidate backend list (preferred first, then all others)
-    # so failover can try the next one if execute() raises.
+    # Build health-aware ordered candidate list:
+    # 1) Honor explicit preferred_provider if set.
+    # 2) Otherwise only include providers whose backend reports AVAILABLE health
+    #    and never silently substitute the random 'local_simulator' stub.
     all_providers = []
     if requirements.preferred_provider:
         p = provider_registry.get_provider(requirements.preferred_provider)
         if p:
             all_providers.append(p)
-    all_providers += [
-        provider_registry.get_provider(name)
-        for name in provider_registry.list_providers()
-        if provider_registry.get_provider(name) not in all_providers
-    ]
+        else:
+            return {
+                "status": "ROUTING_FAILED",
+                "result": None,
+                "routing": {"attempted": [{"provider": requirements.preferred_provider, "outcome": "UNKNOWN_PROVIDER"}], "final_provider": None, "final_backend": None, "failover_count": 0},
+                "errors": [f"Requested provider '{requirements.preferred_provider}' is not registered."],
+            }
+    else:
+        for name in provider_registry.list_providers():
+            if name == "local_simulator":
+                continue
+            p = provider_registry.get_provider(name)
+            if not p:
+                continue
+            b = p.negotiate(requirements)
+            if b and b.health(0).status.value == "AVAILABLE":
+                all_providers.append(p)
+            else:
+                attempts.append({
+                    "provider": name,
+                    "outcome": "EXCLUDED_UNAVAILABLE" if b else "NO_CAPABLE_BACKEND",
+                })
 
     tried = 0
     for provider in all_providers:
