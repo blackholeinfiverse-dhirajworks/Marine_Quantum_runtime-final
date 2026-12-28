@@ -1566,6 +1566,11 @@ async def global_error_handler(request: Request, exc: Exception):
 
 
 # ── Entry point ────────────────────────────────────────────────────────────────
+from src.quantum.primitives_router import router as _primitives_router
+
+app.include_router(_primitives_router, dependencies=[Auth])
+
+
 @app.get("/")
 def home():
     return {
